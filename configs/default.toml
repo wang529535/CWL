@@ -1,0 +1,58 @@
+[data]
+root = "data/raw/deep_starmap"
+cache = "data/processed/starmap"
+sample = "main"
+split_seed = 2026
+split_fractions = [0.65, 0.175, 0.175]
+block_um = 500.0
+buffer_um = 40.0
+reference_fraction = 0.15
+cells_per_spot = 10
+group_radius_um = 125.0
+xyz_scale = [0.32, 0.32, 0.70]
+count_scale = 1000.0
+csv_chunk_rows = 4096
+# Zero means all available cells.
+max_cells = 0
+
+[graph]
+mode = "3d_xyz"
+num_neighbors = 12
+# Zero disables the distance cap for the graph.
+radius_um = 0.0
+layer_um = 25.0
+shuffle_xy_um = 500.0
+cross_depth_um = 15.0
+
+[model]
+architecture = "hybrid"
+hidden_dim = 128
+latent_dim = 32
+residual_scale = 1.0
+
+[training]
+epochs = 75
+learning_rate = 0.001
+reference_weight = 1.0
+local_weight = 0.03
+spatial_weight = 0.03
+negative_distance_um = 250.0
+pair_samples_per_spot = 1
+# Zero uses full-graph training and inference.
+batch_size = 0
+threads = 4
+seed = 17
+
+[ot]
+a = "uniform"
+b = "reference_frequency"
+mode = "semirelaxed"
+epsilon = 0.10
+reference_tau = 0.10
+max_iter = 300
+tolerance = 0.000001
+
+[experiment]
+seeds = [17, 41, 73]
+scales = [1000, 2000, 4000, 8000, 16000, 0]
+scale_epochs = 5
