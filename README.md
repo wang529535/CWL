@@ -2,6 +2,8 @@
 
 本仓库实现 [baseline v0.3](doc/Deep_STARmap_3D_Deconvolution_Baseline_Codex_v0.3.md)。用小鼠脑厚组织的单细胞计数和 XYZ 坐标生成伪 spot，按 19 个主类预测细胞比例。训练通过共享表达 MLP、Spot 专属残差 GCN 和共享 Decoder 学习表示。Sinkhorn 使用冻结的表示进行推理。验证和测试的比例真值存放在独立评测文件。
 
+5060 上的正式对照与规模扫描见 [实验报告](doc/EXPERIMENT_REPORT.md)。
+
 ## 环境
 
 在仓库根目录用 uv 安装锁定的 Python 3.12 和依赖。CUDA 版使用 PyTorch 2.8 的 cu128 构建。
