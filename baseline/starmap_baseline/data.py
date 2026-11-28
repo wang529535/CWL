@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
 import shutil
@@ -42,6 +43,8 @@ def read_tables(paths: tuple[Path, Path], chunk_rows: int):
         if len(set(genes)) != len(genes) or np.any(genes == ""):
             raise ValueError("Gene names must be unique and nonempty.")
         while lines := list(islice(stream, chunk_rows)):
+            if any(line.translate(None, b"0123456789,\r\n") for line in lines):
+                raise ValueError("Expected raw integer count text, without log or normalized values.")
             chunk = np.loadtxt(lines, delimiter=",", dtype=np.int32, ndmin=2)
             if chunk.shape[1] != len(genes) or np.any(chunk < 0):
                 raise ValueError("Expected nonnegative integer counts in published gene order.")
@@ -250,8 +253,8 @@ def prepare(config: dict, measurements: Measurements, reference_cache: Path | No
         write_json(temporary / "manifest.json", manifest)
         try:
             temporary.rename(cache)
-        except FileExistsError:
-            if not (cache / "manifest.json").exists():
+        except OSError as exc:
+            if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not (cache / "manifest.json").exists():
                 raise
     finally:
         if temporary.exists():

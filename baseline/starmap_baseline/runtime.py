@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import shutil
 import subprocess
 import threading
 import time
@@ -49,11 +50,12 @@ def environment(device) -> dict:
     if device.type == "cuda":
         info.update(gpu=torch.cuda.get_device_name(device),
                     gpu_mib=torch.cuda.get_device_properties(device).total_memory / 2**20)
-        result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-            text=True, capture_output=True, check=False,
-        )
-        info["nvidia_driver"] = result.stdout.splitlines()[0] if result.stdout else None
+        if executable := shutil.which("nvidia-smi"):
+            result = subprocess.run(
+                [executable, "--query-gpu=driver_version", "--format=csv,noheader"],
+                text=True, capture_output=True, check=False,
+            )
+            info["nvidia_driver"] = result.stdout.splitlines()[0] if result.stdout else None
     return info
 
 

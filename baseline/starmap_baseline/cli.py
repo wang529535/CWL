@@ -16,7 +16,7 @@ def result_directory(path: Path) -> Path:
 
 
 def full_run(cache, config, device, out, max_spots, infer_split="validation", inference_batch_size=None,
-             max_query_spots=None):
+             max_query_spots=None, profile_training=False):
     from .engine import encode, save_predictions, solve, train
     from .evaluation import evaluate_file
     from .runtime import environment
@@ -25,7 +25,7 @@ def full_run(cache, config, device, out, max_spots, infer_split="validation", in
     details = {"config": config, "cache": str(cache), "max_spots": max_spots,
                "inference_split": infer_split, "environment": environment(device)}
     try:
-        details["training"] = train(cache, config, device, out, max_spots, measurements)
+        details["training"] = train(cache, config, device, out, max_spots, measurements, profile_training)
         query_limit = max_spots if max_query_spots is None else max_query_spots
         encoded = encode(cache, infer_split, out / "checkpoint.pt", device, query_limit, measurements,
                          batch_size=inference_batch_size)
@@ -74,6 +74,7 @@ def main(argv=None):
             sub.add_argument("--batch-size", type=int)
             sub.add_argument("--hidden-dim", type=int)
             sub.add_argument("--neighbors", type=int)
+            sub.add_argument("--profile-training", action="store_true")
         if command == "run":
             sub.add_argument("--max-query-spots", type=int)
         if command == "infer":
@@ -151,12 +152,12 @@ def main(argv=None):
         if args.command == "train":
             from .engine import train
 
-            stats = train(args.cache, config, device, out, args.max_spots, measurements)
+            stats = train(args.cache, config, device, out, args.max_spots, measurements, args.profile_training)
             write_json(out / "run.json", {"config": config, "training": stats, "phases": measurements.phases,
                                          "environment": environment(device), "cache": str(args.cache)})
             return
         run = full_run(args.cache, config, device, out, args.max_spots, args.split, args.inference_batch_size,
-                       args.max_query_spots)
+                       args.max_query_spots, args.profile_training)
         print(run["scores"])
     elif args.command == "experiments":
         from .experiments import run_experiments

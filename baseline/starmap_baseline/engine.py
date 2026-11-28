@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,7 @@ from .data import load_inputs, normalize
 from .graph import build_graph, sample_pairs
 from .model import DeconvolutionEncoder, context, gradient_routing
 from .ot import sinkhorn
-from .runtime import Measurements, write_json
+from .runtime import Measurements, sha256_file, write_json
 
 
 def make_device(name: str) -> torch.device:
@@ -42,7 +43,8 @@ def load_reference(cache):
         return {k: stored[k] for k in ("counts", "types", "genes", "sizes")}
 
 
-def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurements: Measurements):
+def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurements: Measurements,
+          profile_training=False):
     train_config = config["training"]
     seed = train_config["seed"]
     torch.manual_seed(seed)
@@ -65,27 +67,33 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
     if train_config["epochs"] < 1 or batch_size < 1:
         raise ValueError("Epochs and effective batch size must be positive.")
     history, routing = [], {}
-    def fit_epoch(epoch: int, log: SummaryWriter):
+    def fit_epoch(epoch: int, log: SummaryWriter, profiling=False):
         order = rng.permutation(rows) if batch_size < len(rows) else rows
         totals = np.zeros(5)
+        zone = torch.profiler.record_function if profiling else lambda _: nullcontext()
         for core in np.array_split(order, (len(order) + batch_size - 1) // batch_size):
-            src, dst, labels, distances = sample_pairs(graph, core, train_config, rng)
-            targets = np.unique(np.concatenate((core, src, dst)))
-            value, lookup, adj = context(expression, targets, adjacency, device)
-            z = model.encode_spot(value, lookup, adj)
-            z_ref = model.encode_reference(reference_expr)
-            to_tensor = lambda values: torch.as_tensor(values, device=device)
-            result = model.loss(z, z_ref, to_tensor(np.searchsorted(targets, core)),
-                                {"left": to_tensor(np.searchsorted(targets, src)),
-                                 "right": to_tensor(np.searchsorted(targets, dst)),
-                                 "labels": to_tensor(labels), "distances": to_tensor(distances),
-                                 "input_core": expression[torch.as_tensor(core)].to(device),
-                                 "input_ref": reference_expr}, train_config)
+            with zone("sample_pairs_and_prepare_sparse_context"):
+                src, dst, labels, distances = sample_pairs(graph, core, train_config, rng)
+                targets = np.unique(np.concatenate((core, src, dst)))
+                value, lookup, adj = context(expression, targets, adjacency, device)
+            with zone("expression_encoders_and_spot_gcn"):
+                z = model.encode_spot(value, lookup, adj)
+                z_ref = model.encode_reference(reference_expr)
+            with zone("shared_decoder_and_sampled_losses"):
+                to_tensor = lambda values: torch.as_tensor(values, device=device)
+                result = model.loss(z, z_ref, to_tensor(np.searchsorted(targets, core)),
+                                    {"left": to_tensor(np.searchsorted(targets, src)),
+                                     "right": to_tensor(np.searchsorted(targets, dst)),
+                                     "labels": to_tensor(labels), "distances": to_tensor(distances),
+                                     "input_core": expression[torch.as_tensor(core)].to(device),
+                                     "input_ref": reference_expr}, train_config)
             if epoch == 0 and not routing:
                 routing.update(gradient_routing(model, result["spot"], result["reference"]))
             optimizer.zero_grad(set_to_none=True)
-            result["total"].backward()
-            optimizer.step()
+            with zone("loss_backward"):
+                result["total"].backward()
+            with zone("optimizer_step"):
+                optimizer.step()
             totals += len(core) * torch.stack(tuple(result.values())).detach().cpu().numpy()
         means = dict(zip(result, (totals / len(expression)).tolist(), strict=True))
         if not np.isfinite(list(means.values())).all():
@@ -99,13 +107,24 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
         with measurements.phase("train_warmup_epoch"):
             fit_epoch(0, log)
         with measurements.phase("train_remaining_epochs"):
-            for epoch in range(1, train_config["epochs"]):
+            normal_epochs = train_config["epochs"] - int(profile_training and train_config["epochs"] > 1)
+            for epoch in range(1, normal_epochs):
                 fit_epoch(epoch, log)
+        if normal_epochs < train_config["epochs"]:
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            if device.type == "cuda":
+                activities.append(torch.profiler.ProfilerActivity.CUDA)
+            with measurements.phase("train_profiled_epoch"):
+                with torch.profiler.profile(activities=activities, profile_memory=True) as profile:
+                    fit_epoch(normal_epochs, log, profiling=True)
+            sort = "device_time_total" if device.type == "cuda" else "cpu_time_total"
+            (out / "training_profile.txt").write_text(profile.key_averages().table(sort_by=sort, row_limit=80))
 
     with measurements.phase("write_checkpoint"):
         torch.save({"state": model.state_dict(), "config": config,
                     "genes": spot["genes"].tolist(), "types": reference["types"].tolist(),
-                    "data_key": cache.name}, out / "checkpoint.pt")
+                    "data_key": cache.name,
+                    "reference_sha256": sha256_file(cache / "inputs" / "reference.npz")}, out / "checkpoint.pt")
         with (out / "losses.csv").open("w", newline="") as stream:
             writer = csv.DictWriter(stream, history[0])
             writer.writeheader()
@@ -144,6 +163,9 @@ def encode(cache, split, checkpoint, device, max_spots, measurements, batch_size
                 not np.array_equal(reference["genes"], payload["genes"]) or
                 not np.array_equal(reference["types"], payload["types"])):
             raise ValueError("Checkpoint and query gene or type dictionaries differ.")
+        expected_reference = payload.get("reference_sha256")
+        if expected_reference and expected_reference != sha256_file(cache / "inputs" / "reference.npz"):
+            raise ValueError("Query reference differs from the checkpoint's frozen reference.")
         scale = config["data"]["count_scale"]
         expression = expression_tensor(spot["counts"], scale)
         reference_expr = expression_tensor(reference["counts"], scale).to(device)
