@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import numpy as np
 import torch
 from scipy import sparse
@@ -27,12 +29,14 @@ class DeconvolutionEncoder(nn.Module):
         self.pair_head = nn.Sequential(nn.Linear(latent, latent), nn.GELU(), nn.Linear(latent, 1))
         self.residual_scale = config["residual_scale"]
 
-    def encode_spot(self, expression, targets, adjacency=None):
-        h = self.expression_encoder(expression)
+    def encode_spot(self, expression, targets, adjacency=None, zone=nullcontext):
+        with zone("spot_expression_mlp"):
+            h = self.expression_encoder(expression)
         if self.spatial is None:
             return h[targets]
-        graph_signal = torch.sparse.mm(adjacency, h)
-        return h[targets] + self.residual_scale * self.spatial(graph_signal)
+        with zone("spot_sparse_gcn"):
+            graph_signal = torch.sparse.mm(adjacency, h)
+            return h[targets] + self.residual_scale * self.spatial(graph_signal)
 
     def encode_reference(self, expression):
         encoder = self.independent_ref if self.independent_ref is not None else self.expression_encoder

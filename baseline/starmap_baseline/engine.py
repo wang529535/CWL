@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -67,17 +67,32 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
     if train_config["epochs"] < 1 or batch_size < 1:
         raise ValueError("Epochs and effective batch size must be positive.")
     history, routing = [], {}
-    def fit_epoch(epoch: int, log: SummaryWriter, profiling=False):
+    event_groups = {}
+
+    @contextmanager
+    def profiled_zone(name):
+        with torch.profiler.record_function(name):
+            if device.type == "cuda":
+                start = torch.cuda.Event(enable_timing=True)
+                stop = torch.cuda.Event(enable_timing=True)
+                stream = torch.cuda.current_stream(device)
+                start.record(stream)
+                yield
+                stop.record(stream)
+                event_groups.setdefault(name, []).append((start, stop))
+            else:
+                yield
+
+    def fit_epoch(epoch: int, log: SummaryWriter, zone=nullcontext):
         order = rng.permutation(rows) if batch_size < len(rows) else rows
         totals = np.zeros(5)
-        zone = torch.profiler.record_function if profiling else lambda _: nullcontext()
         for core in np.array_split(order, (len(order) + batch_size - 1) // batch_size):
             with zone("sample_pairs_and_prepare_sparse_context"):
                 src, dst, labels, distances = sample_pairs(graph, core, train_config, rng)
                 targets = np.unique(np.concatenate((core, src, dst)))
                 value, lookup, adj = context(expression, targets, adjacency, device)
-            with zone("expression_encoders_and_spot_gcn"):
-                z = model.encode_spot(value, lookup, adj)
+            z = model.encode_spot(value, lookup, adj, zone)
+            with zone("reference_expression_mlp"):
                 z_ref = model.encode_reference(reference_expr)
             with zone("shared_decoder_and_sampled_losses"):
                 to_tensor = lambda values: torch.as_tensor(values, device=device)
@@ -111,14 +126,17 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
             for epoch in range(1, normal_epochs):
                 fit_epoch(epoch, log)
         if normal_epochs < train_config["epochs"]:
-            activities = [torch.profiler.ProfilerActivity.CPU]
-            if device.type == "cuda":
-                activities.append(torch.profiler.ProfilerActivity.CUDA)
             with measurements.phase("train_profiled_epoch"):
-                with torch.profiler.profile(activities=activities, profile_memory=True) as profile:
-                    fit_epoch(normal_epochs, log, profiling=True)
-            sort = "device_time_total" if device.type == "cuda" else "cpu_time_total"
-            (out / "training_profile.txt").write_text(profile.key_averages().table(sort_by=sort, row_limit=80))
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True
+                ) as profile:
+                    fit_epoch(normal_epochs, log, profiled_zone)
+            (out / "training_profile.txt").write_text(
+                profile.key_averages().table(sort_by="cpu_time_total", row_limit=80))
+            if event_groups:
+                write_json(out / "training_cuda_events.json",
+                           {name: sum(start.elapsed_time(stop) for start, stop in events)
+                            for name, events in event_groups.items()})
 
     with measurements.phase("write_checkpoint"):
         torch.save({"state": model.state_dict(), "config": config,
