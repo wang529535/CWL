@@ -139,10 +139,44 @@ def group_cells(xyz: np.ndarray, cells: np.ndarray, group_size: int, radius: flo
     return np.array(groups, dtype=np.int64).reshape(-1, group_size)
 
 
+def capture_hex_spots(xyz, cells, diameter, pitch, thickness, *, block_um=None):
+    """Assign cell centers to nonoverlapping disks in disjoint physical slabs."""
+    if not 0 < diameter <= pitch or thickness <= 0:
+        raise ValueError("Require positive, nonoverlapping spot diameters and slab thickness.")
+    points = xyz[cells]
+    height = pitch * np.sqrt(3) / 2
+    rows = np.floor(points[:, 1] / height).astype(np.int64)
+    options = np.column_stack([rows, rows + 1])
+    offset = (options % 2) * (pitch / 2)
+    columns = np.rint((points[:, 0, None] - offset) / pitch).astype(np.int64)
+    dx = points[:, 0, None] - (columns * pitch + offset)
+    dy = points[:, 1, None] - options * height
+    distance = dx**2 + dy**2
+    best = distance.argmin(axis=1)
+    index = np.arange(len(cells))
+    keep = distance[index, best] <= (diameter / 2)**2
+    if block_um is not None:
+        center_xy = np.column_stack([(columns[index, best] + (options[index, best] % 2) / 2) * pitch,
+                                     options[index, best] * height])
+        remainder = np.remainder(center_xy, block_um)
+        keep &= np.all(np.minimum(remainder, block_um - remainder) >= diameter / 2, axis=1)
+    z = np.floor(points[:, 2] / thickness).astype(np.int64)
+    keys = np.column_stack([z, options[index, best], columns[index, best]])[keep]
+    unique, inverse, sizes = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    group_order = np.argsort(inverse, kind="stable")
+    centers = np.column_stack([(unique[:, 2] + (unique[:, 1] % 2) / 2) * pitch,
+                               unique[:, 1] * height, (unique[:, 0] + .5) * thickness])
+    return cells[keep][group_order], np.r_[0, sizes.cumsum()], centers
+
+
+def membership_matrix(rows, offsets, n_cells):
+    return sparse.csr_matrix((np.ones(len(rows), dtype=np.int32), rows, offsets),
+                             shape=(len(offsets) - 1, n_cells))
+
+
 def aggregate(counts: sparse.csr_matrix, groups: np.ndarray) -> np.ndarray:
     n, k = groups.shape
-    matrix = sparse.csr_matrix((np.ones(n * k, dtype=np.int32), groups.ravel(),
-                                np.arange(n + 1) * k), shape=(n, counts.shape[0]))
+    matrix = membership_matrix(groups.ravel(), np.arange(n + 1) * k, counts.shape[0])
     return (matrix @ counts).toarray().astype(np.float32)
 
 
@@ -155,7 +189,14 @@ def normalize(counts: np.ndarray, count_scale: float) -> np.ndarray:
 
 def _cache_key(paths, config, reference_cache):
     source = [(str(path.resolve()), path.stat().st_size, path.stat().st_mtime_ns) for path in paths]
-    basis = [CACHE_VERSION, config, source, str(reference_cache.resolve()) if reference_cache else None]
+    options = dict(config)
+    if options.get("spot_layout", "fixed_cells") == "fixed_cells":
+        for setting in ("spot_layout", "spot_diameter_um", "spot_pitch_um", "section_thickness_um"):
+            options.pop(setting, None)
+    for setting in ("sparse_counts", "group_depth_um"):
+        if not options.get(setting):
+            options.pop(setting, None)
+    basis = [CACHE_VERSION, options, source, str(reference_cache.resolve()) if reference_cache else None]
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:20]
 
 
@@ -226,28 +267,61 @@ def prepare(config: dict, measurements: Measurements, reference_cache: Path | No
             np.savez(temporary / "inputs" / "reference.npz", **ref_input)
             manifest["splits"] = {}
             for name, cells in splits.items():
-                members = group_cells(xyz, cells, config["cells_per_spot"],
-                                      config["group_radius_um"], config["block_um"])
-                if not len(members):
+                layout = config.get("spot_layout", "fixed_cells")
+                if layout == "visium":
+                    rows, offsets, centers = capture_hex_spots(xyz, cells, config["spot_diameter_um"],
+                                                               config["spot_pitch_um"],
+                                                               config["section_thickness_um"],
+                                                               block_um=config["block_um"] if sample == "main" else None)
+                    provenance = {"cell_rows": rows, "indptr": offsets}
+                elif layout == "fixed_cells":
+                    depth = config.get("group_depth_um", 0)
+                    bands = np.floor(xyz[cells, 2] / depth) if depth else np.zeros(len(cells))
+                    members = np.concatenate([
+                        group_cells(xyz, cells[bands == band], config["cells_per_spot"],
+                                    config["group_radius_um"], config["block_um"])
+                        for band in np.unique(bands)
+                    ])
+                    rows = members.ravel()
+                    offsets = np.arange(len(members) + 1) * config["cells_per_spot"]
+                    centers = xyz[members].mean(axis=1)
+                    provenance = {"cell_rows": members}
+                else:
+                    raise ValueError(f"Unknown spot layout: {layout}")
+                if not len(rows):
                     raise ValueError(f"No pseudo-spots generated for {name}.")
-                values = aggregate(counts, members)
-                expected = np.asarray(counts[members.ravel()].sum(axis=0)).ravel()
-                if not np.array_equal(values.sum(axis=0, dtype=np.float64), expected):
+                sizes = np.diff(offsets)
+                membership = membership_matrix(rows, offsets, counts.shape[0])
+                values = (membership @ counts).astype(np.float32)
+                expected = np.asarray(counts[rows].sum(axis=0)).ravel()
+                if not np.array_equal(np.asarray(values.sum(axis=0, dtype=np.float64)).ravel(), expected):
                     raise ValueError(f"Raw count conservation failed for {name}.")
-                spot_ids = np.array([f"{sample}:{name}:{row}" for row in members.min(axis=1)])
-                centers = xyz[members].mean(axis=1)
-                np.savez(temporary / "inputs" / f"{name}.npz", counts=values,
-                         xyz=centers, spot_ids=spot_ids, genes=genes)
-                np.savez(temporary / "provenance" / f"{name}.npz", cell_rows=members,
+                spot_ids = np.array([f"{sample}:{name}:{row}" for row in np.minimum.reduceat(rows, offsets[:-1])])
+                metadata = {"xyz": centers, "spot_ids": spot_ids, "genes": genes}
+                if config.get("sparse_counts"):
+                    sparse.save_npz(temporary / "inputs" / f"{name}_counts.npz", values)
+                else:
+                    metadata["counts"] = values.toarray()
+                np.savez(temporary / "inputs" / f"{name}.npz", **metadata)
+                np.savez(temporary / "provenance" / f"{name}.npz", **provenance,
                          spot_ids=spot_ids, assigned_cell_rows=cells)
+                metrics = {}
                 if name != "train":
-                    proportions = np.eye(len(types), dtype=np.float32)[type_index[members]].mean(axis=1)
+                    proportions = np.zeros((len(sizes), len(types)), dtype=np.float32)
+                    np.add.at(proportions, (np.repeat(np.arange(len(sizes)), sizes), type_index[rows]), 1)
+                    proportions /= sizes[:, None]
+                    metrics["mixed_type_spots"] = int(((proportions > 0).sum(axis=1) > 1).sum())
                     np.savez(temporary / "targets" / f"{name}.npz",
                              proportions=proportions, spot_ids=spot_ids, types=types)
+                z = xyz[rows, 2]
+                z_span = np.maximum.reduceat(z, offsets[:-1]) - np.minimum.reduceat(z, offsets[:-1])
                 manifest["splits"][name] = {
-                    "assigned_cells": len(cells), "grouped_cells": members.size,
-                    "ungrouped_cells": len(cells) - members.size, "spots": len(members),
-                    "spot_totals_quantiles": np.quantile(values.sum(axis=1), [0, .5, .95, 1]).tolist(),
+                    "assigned_cells": len(cells), "grouped_cells": len(rows),
+                    "ungrouped_cells": len(cells) - len(rows), "spots": len(sizes),
+                    "cells_per_spot_median": float(np.median(sizes)),
+                    "depth_span_um_median": float(np.median(z_span)),
+                    "spot_totals_quantiles": np.quantile(np.asarray(values.sum(axis=1)), [0, .5, .95, 1]).tolist(),
+                    **metrics,
                 }
         manifest["phases"] = measurements.phases
         write_json(temporary / "manifest.json", manifest)
@@ -262,7 +336,7 @@ def prepare(config: dict, measurements: Measurements, reference_cache: Path | No
     return cache
 
 
-def load_inputs(cache: Path, split: str, max_spots: int = 0) -> dict:
+def load_inputs(cache: Path, split: str, max_spots: int = 0, *, sparse_counts: bool = False) -> dict:
     with np.load(cache / "inputs" / f"{split}.npz") as stored:
         size = len(stored["spot_ids"])
         if 0 < max_spots < size:
@@ -273,4 +347,10 @@ def load_inputs(cache: Path, split: str, max_spots: int = 0) -> dict:
             rows = np.sort(closest)
         else:
             rows = slice(None)
-        return {k: stored[k] if k == "genes" else stored[k][rows] for k in stored.files}
+        result = {k: stored[k] if k == "genes" else stored[k][rows] for k in stored.files}
+    if "counts" not in result:
+        counts = sparse.load_npz(cache / "inputs" / f"{split}_counts.npz")[rows]
+        result["counts"] = counts if sparse_counts else counts.toarray()
+    elif sparse_counts:
+        result["counts"] = sparse.csr_matrix(result["counts"])
+    return result

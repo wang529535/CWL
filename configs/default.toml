@@ -12,6 +12,12 @@ group_radius_um = 125.0
 xyz_scale = [0.32, 0.32, 0.70]
 count_scale = 1000.0
 csv_chunk_rows = 4096
+spot_layout = "fixed_cells"
+group_depth_um = 0.0
+spot_diameter_um = 55.0
+spot_pitch_um = 100.0
+section_thickness_um = 10.0
+sparse_counts = false
 # Zero means all available cells.
 max_cells = 0
 
@@ -23,6 +29,7 @@ radius_um = 0.0
 layer_um = 25.0
 shuffle_xy_um = 500.0
 cross_depth_um = 15.0
+z_weight = 1.0
 
 [model]
 architecture = "hybrid"

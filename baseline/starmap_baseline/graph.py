@@ -31,12 +31,41 @@ def _nearest(geometry, degree, radius):
     return rows[keep], neighbor[keep]
 
 
+def _slice_neighbors(xyz, layers, degree, radius, adjacent):
+    source, destination = [], []
+    blocks = {layer: np.flatnonzero(layers == layer) for layer in np.unique(layers)}
+    for layer, query in blocks.items():
+        eligible = [query]
+        if adjacent:
+            eligible += [blocks[v] for v in (layer - 1, layer + 1) if v in blocks]
+        candidate = np.concatenate(eligible)
+        k = min(degree + 1, len(candidate))
+        if k < 2:
+            continue
+        dist, ids = cKDTree(xyz[candidate]).query(xyz[query], k=k)
+        rows = np.broadcast_to(query[:, None], ids.shape)
+        columns = candidate[ids]
+        keep = (rows != columns) & (dist <= radius)
+        keep &= np.cumsum(keep, axis=1) <= degree
+        source.append(rows[keep])
+        destination.append(columns[keep])
+    if not source:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    return np.concatenate(source), np.concatenate(destination)
+
+
 def build_graph(xyz: np.ndarray, config: dict, seed: int) -> SpatialGraph:
     n = len(xyz)
     if not n or config["num_neighbors"] < 1:
         raise ValueError("Graph construction needs at least one spot and one neighbor.")
     mode = config["mode"]
-    geometry = xyz.copy()
+    geometry = np.array(xyz, dtype=np.float64, copy=True)
+    z_weight = config.get("z_weight", 1.0)
+    if z_weight <= 0:
+        raise ValueError("z_weight must be positive. Use a 2D mode to omit depth.")
+    radius = config["radius_um"] or np.inf
+    slice_modes = {"2d_within_slice", "3d_adjacent_slices", "slice_shuffle"}
+    layers = np.floor(xyz[:, 2] / config["layer_um"]).astype(np.int64)
     if mode in {"2d_xy", "z_flatten"}:
         geometry = geometry[:, :2]
     elif mode == "z_shuffle":
@@ -46,9 +75,22 @@ def build_graph(xyz: np.ndarray, config: dict, seed: int) -> SpatialGraph:
         for block in np.unique(inverse):
             rows = np.flatnonzero(inverse == block)
             geometry[rows, 2] = rng.permutation(xyz[rows, 2])
-    elif mode not in {"3d_xyz", "same_layer_only"}:
+    elif mode == "slice_shuffle":
+        labels, idx = np.unique(layers, return_inverse=True)
+        permuted = np.random.default_rng(seed).permutation(labels)[idx]
+        geometry[:, 2] += (permuted - layers) * config["layer_um"]
+        layers = permuted
+    elif mode == "2d_within_slice":
+        geometry = geometry[:, :2]
+    elif mode not in {"3d_xyz", "same_layer_only", "3d_adjacent_slices"}:
         raise ValueError(f"Unknown graph mode {mode!r}.")
-    src, dst = _nearest(geometry, config["num_neighbors"], config["radius_um"] or np.inf)
+    if geometry.shape[1] == 3:
+        geometry[:, 2] *= z_weight
+    if mode in slice_modes:
+        src, dst = _slice_neighbors(geometry, layers, config["num_neighbors"],
+                                    radius, adjacent=mode != "2d_within_slice")
+    else:
+        src, dst = _nearest(geometry, config["num_neighbors"], radius)
     if mode == "same_layer_only":
         layers = np.floor(xyz[:, 2] / config["layer_um"])
         keep = layers[src] == layers[dst]
@@ -71,6 +113,8 @@ def build_graph(xyz: np.ndarray, config: dict, seed: int) -> SpatialGraph:
         "isolated_spots": int(np.count_nonzero(degree == 0)), "components": int(components),
         "cross_depth_um": config["cross_depth_um"],
         "cross_depth_fraction": float(cross.mean()) if len(cross) else 0.0,
+        "cross_slice_fraction": float((np.floor(xyz[src, 2] / config["layer_um"]) !=
+                                      np.floor(xyz[dst, 2] / config["layer_um"])).mean()) if len(src) else 0.0,
         "spots_with_cross_depth_fraction": len(np.unique(src[cross])) / n,
         "edge_length_um_quantiles": np.quantile(ranges, [.1, .5, .9]).tolist() if len(ranges) else [],
         "cross_depth_sensitivity": {str(t): float((dz >= t).mean()) if len(dz) else 0.0

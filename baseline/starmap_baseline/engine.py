@@ -44,7 +44,7 @@ def load_reference(cache):
 
 
 def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurements: Measurements,
-          profile_training=False):
+          profile_training=False, *, reuse_full_context=True):
     train_config = config["training"]
     seed = train_config["seed"]
     torch.manual_seed(seed)
@@ -68,6 +68,10 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
         raise ValueError("Epochs and effective batch size must be positive.")
     history, routing = [], {}
     event_groups = {}
+    full_context = None
+    if reuse_full_context and batch_size >= len(rows):
+        with measurements.phase("prepare_full_graph_context"):
+            full_context = context(expression, rows, adjacency, device)
 
     @contextmanager
     def profiled_zone(name):
@@ -89,8 +93,14 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
         for core in np.array_split(order, (len(order) + batch_size - 1) // batch_size):
             with zone("sample_pairs_and_prepare_sparse_context"):
                 src, dst, labels, distances = sample_pairs(graph, core, train_config, rng)
-                targets = np.unique(np.concatenate((core, src, dst)))
-                value, lookup, adj = context(expression, targets, adjacency, device)
+                if full_context is None:
+                    targets = np.unique(np.concatenate((core, src, dst)))
+                    value, lookup, adj = context(expression, targets, adjacency, device)
+                    input_core = expression[torch.as_tensor(core)].to(device)
+                else:
+                    targets = rows
+                    value, lookup, adj = full_context
+                    input_core = value
             z = model.encode_spot(value, lookup, adj, zone)
             with zone("reference_expression_mlp"):
                 z_ref = model.encode_reference(reference_expr)
@@ -100,7 +110,7 @@ def train(cache: Path, config: dict, device, out: Path, max_spots: int, measurem
                                     {"left": to_tensor(np.searchsorted(targets, src)),
                                      "right": to_tensor(np.searchsorted(targets, dst)),
                                      "labels": to_tensor(labels), "distances": to_tensor(distances),
-                                     "input_core": expression[torch.as_tensor(core)].to(device),
+                                     "input_core": input_core,
                                      "input_ref": reference_expr}, train_config)
             if epoch == 0 and not routing:
                 routing.update(gradient_routing(model, result["spot"], result["reference"]))
@@ -171,7 +181,7 @@ def _summary(tensor):
 
 
 @torch.inference_mode()
-def encode(cache, split, checkpoint, device, max_spots, measurements, batch_size=None):
+def encode(cache, split, checkpoint, device, max_spots, measurements, batch_size=None, *, diagnostics=True):
     with measurements.phase("load_query_inputs"):
         model, payload = load_checkpoint(checkpoint, device)
         config = payload["config"]
@@ -202,18 +212,25 @@ def encode(cache, split, checkpoint, device, max_spots, measurements, batch_size
             adj = graph.mean if model.spatial is not None else None
             values, lookup, sparse_graph = context(expression, targets, adj, device)
             result = model.encode_spot(values, lookup, sparse_graph)
-            squared_error += F.mse_loss(model.decoder(result), expression[start:start + len(targets)].to(device),
-                                        reduction="sum")
+            if diagnostics:
+                squared_error += F.mse_loss(model.decoder(result), expression[start:start + len(targets)].to(device),
+                                            reduction="sum")
             encoded.append(result)
         z = torch.cat(encoded)
         ref_z = model.encode_reference(reference_expr)
         cost = (1 - F.normalize(z) @ F.normalize(ref_z).T).clamp(0, 2)
+    if not diagnostics:
+        return {"cost": cost, "spot": spot, "reference": reference, "graph": graph.stats,
+                "embedding": {}, "config": config}
     with measurements.phase("embedding_diagnostics"):
         sampled = torch.linspace(0, n - 1, min(256, n), device=device).long()
         ref_unit = F.normalize(ref_z)
         spot_unit = F.normalize(z[sampled])
         spot_similarity = spot_unit @ spot_unit.T
         upper = torch.triu_indices(len(sampled), len(sampled), 1, device=device)
+        cost_limit = 2**24
+        cost_summary = cost if cost.numel() <= cost_limit else cost[
+            torch.linspace(0, n - 1, min(n, cost_limit // cost.shape[1]), device=device).long()]
         embedding = {
             "spot_reconstruction_mse": float(squared_error / expression.numel()),
             "reference_reconstruction_mse": float(F.mse_loss(model.decoder(ref_z), reference_expr)),
@@ -222,7 +239,8 @@ def encode(cache, split, checkpoint, device, max_spots, measurements, batch_size
             "reference_embedding_feature_sd": _summary(ref_z.std(dim=0, unbiased=False)),
             "spot_pair_cosine_sample": _summary(spot_similarity[upper[0], upper[1]]) if len(sampled) > 1 else None,
             "reference_cosine_matrix": (ref_unit @ ref_unit.T).cpu().tolist(),
-            "spot_reference_cosine": _summary(1 - cost), "ot_cost": _summary(cost),
+            "spot_reference_cosine": _summary(1 - cost_summary), "ot_cost": _summary(cost_summary),
+            "ot_cost_summary_spots": len(cost_summary),
         }
     return {"cost": cost, "spot": spot, "reference": reference, "graph": graph.stats,
             "embedding": embedding, "preview_cost": cost[sampled].cpu().numpy(), "config": config}

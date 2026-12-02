@@ -58,11 +58,12 @@ def main(argv=None):
     prep.add_argument("--max-cells", type=int)
     check = commands.add_parser("check-device", help="Run sparse forward and backward on the selected device.")
     check.add_argument("--device", default="auto")
-    for command in ("train", "run", "infer", "experiments", "scale"):
+    for command in ("train", "run", "infer", "experiments", "scale", "fit-proportions", "spatial-experiments"):
         sub = commands.add_parser(command)
         sub.add_argument("--device", default="auto")
         sub.add_argument("--out", type=Path, required=True)
-        sub.add_argument("--max-spots", type=int, default=0)
+        if command != "spatial-experiments":
+            sub.add_argument("--max-spots", type=int, default=0)
         sub.add_argument("--cache", type=Path, required=True)
         if command != "infer":
             sub.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -80,6 +81,14 @@ def main(argv=None):
         if command == "infer":
             sub.add_argument("--checkpoint", type=Path, required=True)
             sub.add_argument("--frozen-ot", type=Path)
+            sub.add_argument("--prediction-only", action="store_true")
+        if command == "fit-proportions":
+            sub.add_argument("--split", choices=("validation", "test"), default="test")
+            sub.add_argument("--strength", type=float, default=0.0)
+            sub.add_argument("--steps", type=int, default=240)
+            sub.add_argument("--chunk-size", type=int, default=4096)
+        if command == "spatial-experiments":
+            sub.add_argument("--scale-only", action="store_true")
         if command == "scale":
             sub.add_argument("--rerun-batch-size", type=int, default=512)
             sub.add_argument("--query-cache", type=Path)
@@ -130,7 +139,7 @@ def main(argv=None):
         payload = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         runtime_setup(payload["config"])
         encoded = encode(args.cache, args.split, args.checkpoint, device, args.max_spots,
-                         measurements, batch_size=args.inference_batch_size)
+                         measurements, batch_size=args.inference_batch_size, diagnostics=not args.prediction_only)
         ot_config = read_json(args.frozen_ot) if args.frozen_ot else encoded["config"]["ot"]
         prediction, diag = solve(encoded, ot_config, measurements)
         save_predictions(out / "prediction.npz", encoded, prediction)
@@ -141,6 +150,22 @@ def main(argv=None):
 
     config = load_config(args.config)
     runtime_setup(config)
+    if args.command == "fit-proportions":
+        from .proportions import infer_proportions
+
+        infer_proportions(args.cache, args.split, config["graph"], config["training"]["seed"], args.strength,
+                          args.steps, args.chunk_size, device, out, args.max_spots)
+        return
+    if args.command == "spatial-experiments":
+        if args.scale_only:
+            from .scale_v2 import run_scale_experiment
+
+            run_scale_experiment(args.cache, config, device, out)
+        else:
+            from .spatial_experiments import run_spatial_experiments
+
+            run_spatial_experiments(args.cache, config, device, out)
+        return
     if args.command in ("train", "run"):
         for key in ("epochs", "batch_size"):
             if getattr(args, key) is not None:

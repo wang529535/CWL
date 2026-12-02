@@ -1,0 +1,7 @@
+[data]
+spot_layout = "visium"
+sparse_counts = true
+
+[graph]
+mode = "3d_adjacent_slices"
+layer_um = 10.0
